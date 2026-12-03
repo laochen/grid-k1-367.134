@@ -23,6 +23,18 @@
 
 这块驱动不能跑 ONNX GPU。ONNX 只用 CPU 版即可（`onnxruntime` 默认 CPU EP），不需要这块驱动。
 
+## 补丁
+
+`kernel-6.6.119.patch` 是相对官方 `NVIDIA-Linux-x86_64-367.134.run` 解压结果的完整差异，共 15 个文件，都在 `kernel/` 里。预编译的 `nv-kernel.o_binary` 和用户态 `.so` 没有改，补丁里不含这些二进制。
+
+在解压目录的上一级执行：
+
+```bash
+sh NVIDIA-Linux-x86_64-367.134.run --extract-only
+cd NVIDIA-Linux-x86_64-367.134
+patch -p1 < /path/to/kernel-6.6.119.patch
+```
+
 ## 只移植了 nvidia.ko
 
 Video Codec SDK 的编解码走 `nvidia.ko`，以及用户态的 `libcuda.so.367.134`、`libnvidia-encode.so.367.134`、`libnvcuvid.so.367.134`。下面三个模块没有移植，完整 `make` 会在它们那里失败：
