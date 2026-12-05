@@ -27,6 +27,18 @@
 
 这块驱动不能跑 ONNX GPU。ONNX 只用 CPU 版即可（`onnxruntime` 默认 CPU EP），不需要这块驱动。
 
+## 脚本
+
+在 gpu01 上按这个顺序执行。脚本在 `scripts/`，需要 root 的步骤会自己调用 `sudo`。
+
+| 顺序 | 脚本 | 做什么 |
+|---|---|---|
+| 1 | `scripts/01-nvidia-modules.sh` | 编译并加载 `nvidia.ko`、`nvidia-uvm.ko`，创建 `/dev/nvidia-uvm` |
+| 2 | `scripts/02-cuda-8.0.sh` | 下载 `cuda_8.0.61_375.26_linux-run`，用 `PERL_USE_UNSAFE_INC=1` 只装 Toolkit 和示例 |
+| 3 | `scripts/03-gcc-5.5.sh` | 下载 GCC 5.5 和 AUR 的五份 libsanitizer 补丁，装到 `/usr/local/gcc-5`，再编 `deviceQuery` |
+
+源码树已经打过 `kernel-6.6.119.patch`。`01` 默认用 `/home/xiaoyong/nvidia驱动/src/NVIDIA-Linux-x86_64-367.134`，可以用 `SRC=` 改。下面各节是这三份脚本里每个步骤的原因。
+
 ## 补丁
 
 `kernel-6.6.119.patch` 是相对官方 `NVIDIA-Linux-x86_64-367.134.run` 解压结果的完整差异，共 15 个文件，都在 `kernel/` 里。预编译的 `nv-kernel.o_binary` 和用户态 `.so` 没有改，补丁里不含这些二进制。
