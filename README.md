@@ -1,10 +1,10 @@
 # GRID K1 在 Linux 6.6 上使用驱动 367.134 和 Video Codec SDK 7.0.1
 
-记录 2026-12-03 在 `gpu01` 上把 NVIDIA 367.134 跑通的过程，方便以后重做。
+记录在 `gpu01` 上把 NVIDIA 367.134 跑通的过程，方便以后重做。2026-12-03 完成 `nvidia.ko` 和 `nvidia-smi`。2026-12-05 完成 GCC 5.5、`nvidia-uvm` 空壳和 CUDA 8.0 的 `deviceQuery`。
 
 ## 结果
 
-四颗 GRID K1 已能被 `nvidia-smi` 识别，驱动版本 `367.134`。
+四颗 GRID K1 已能被 `nvidia-smi` 识别，驱动版本 `367.134`。CUDA 8.0 的 `deviceQuery` 结果是 `PASS`，驱动和运行时都是 8.0，四卡计算能力 3.0，彼此 peer access 为 Yes。
 
 | 项 | 值 |
 |---|---|
@@ -17,7 +17,11 @@
 | 单卡显存 | 4036 MiB |
 | 驱动包 | `NVIDIA-Linux-x86_64-367.134.run` |
 | 源码位置（gpu01） | `/home/xiaoyong/nvidia驱动/src/NVIDIA-Linux-x86_64-367.134` |
-| 编出来的模块 | 该目录下 `kernel/nvidia.ko` |
+| 编出来的模块 | `kernel/nvidia.ko`，以及 `kernel/nvidia-uvm.ko`（只含空壳） |
+| 已安装的 uvm | `/lib/modules/6.6.119-49.22.oc9.x86_64/extra/nvidia-uvm.ko` |
+| CUDA 工具包 | `/usr/local/cuda-8.0`。run 文件里附带的 375.26 驱动不要装 |
+| 宿主编译器 | GCC 5.5.0，`/usr/local/gcc-5`。不要替换 `/usr/bin/g++` |
+| 示例 | `$HOME/NVIDIA_CUDA-8.0_Samples/1_Utilities/deviceQuery` |
 
 367.134 是 GRID K1/K2 的最后一版 Linux 驱动。CUDA 最高 8.0。NVENC 用户态 API 是 7.0（`NvEncodeAPIGetMaxSupportedVersion` 返回 `0x70`）。K1 只有第一代 NVENC，只能做 H.264，不能做 HEVC 编码。
 
@@ -37,16 +41,16 @@ patch -p1 < /path/to/kernel-6.6.119.patch
 
 ## 只移植了 nvidia.ko
 
-Video Codec SDK 的编解码走 `nvidia.ko`，以及用户态的 `libcuda.so.367.134`、`libnvidia-encode.so.367.134`、`libnvcuvid.so.367.134`。下面三个模块没有移植，完整 `make` 会在它们那里失败：
+Video Codec SDK 的编解码走 `nvidia.ko`，以及用户态的 `libcuda.so.367.134`、`libnvidia-encode.so.367.134`、`libnvcuvid.so.367.134`。`nvidia-modeset` 和 `nvidia-drm` 没有移植，完整 `make` 会在它们那里失败。`nvidia-uvm` 也不要编完整的 uvm8，只编 NVIDIA 自带的 `uvm_unsupported.c` 空壳。CUDA 8 初始化时会 `modprobe nvidia-uvm`，没有这个空壳时 `cudaGetDeviceCount` 返回 30（`cudaErrorUnknown`）。
 
 | 模块 | 作用 | 这次要不要 |
 |---|---|---|
 | `nvidia.ko` | 设备节点、CUDA、NVENC/NVDEC | 要 |
 | `nvidia-modeset.ko` | 分辨率和显示输出，`/dev/nvidia-modeset` | 无头编码不需要 |
 | `nvidia-drm.ko` | DRM/KMS，给 Xorg、Wayland 用 | 不需要 |
-| `nvidia-uvm.ko` | CUDA 统一虚拟内存，`cudaMallocManaged` | 普通编码不需要 |
+| `nvidia-uvm.ko` | 空壳字符设备 `/dev/nvidia-uvm`。`cudaMalloc` 和核函数可用，`cudaMallocManaged` 不可用 | 要，而且只能编空壳 |
 
-编译时必须加上 `NV_KERNEL_MODULES=nvidia`。
+`nvidia.ko` 编译时加上 `NV_KERNEL_MODULES=nvidia`。`nvidia-uvm.ko` 单独编，见后面的小节。
 
 ## 内核接口改了哪些
 
@@ -100,7 +104,9 @@ make SYSSRC=/usr/src/kernels/6.6.119-49.22.oc9.x86_64 \
      NV_KERNEL_MODULES=nvidia module
 ```
 
-`SYSSRC` 指到正在运行的内核的 build 目录，里面要有 `.config` 和 `Module.symvers`。OpenCloudOS 上这个目录是 `/usr/src/kernels/$(uname -r)`，不是 `/lib/modules/6.6.119/build`。版本号必须和 `uname -r` 完全一致，包括 `-49.22.oc9.x86_64`。
+`SYSSRC` 指到正在运行的内核的 build 目录，里面要有 `.config` 和 `Module.symvers`。OpenCloudOS 上这个目录是 `/usr/src/kernels/$(uname -r)`。`/lib/modules/$(uname -r)/build` 是指向它的符号链接，可以用。不要写成少了版本后缀的 `/lib/modules/6.6.119/build`。版本号必须和 `uname -r` 完全一致，包括 `-49.22.oc9.x86_64`。
+
+不要用 `sudo make`。这份驱动的 Makefile 把 `M=$(PWD)` 传给 kbuild。`sudo` 会清掉 `PWD`，`M` 变成空，kbuild 就会去编内核自己的 `archheaders`，并在头文件目录里执行 `SYNC auto.conf`。后一次还会把 `CONFIG_DEBUG_INFO_BTF_MODULES` 从 `include/generated/autoconf.h` 里拿掉，随后编出的模块无法 `insmod`。内核模块用系统的 `/usr/bin/gcc`（或 `cc`），不要用 `/usr/local/gcc-5`。
 
 成功时链接出 `kernel/nvidia.ko`。最后一行 `Skipping BTF generation ... unavailability of vmlinux` 只是没生成 BPF 调试信息，模块可以用。
 
@@ -217,3 +223,227 @@ SDK 是另一份包，驱动 run 文件里没有它的头文件。用 7.0.1 的 
 Linux 上开编码会话要走 CUDA，示例一般还要 CUDA 8.0 工具包。K1 上只做 H.264。HEVC 编码会在创建会话时失败。
 
 库的标识字符串是 `NVIDIA NVENCAPI Shared Library 367.134`。功能停在 367 这条分支，不是按文件日期往后续的。
+
+## GCC 5.5
+
+CUDA 8 的 `nvcc` 用 `-ccbin` 指定的 g++ 来编译宿主代码。`/usr/local/cuda-8.0/include/host_config.h` 在 GNU 主版本大于 5 时直接 `#error`。只删掉这行不够：nvcc 8 解析不了 GCC 12 的 libstdc++ 头文件。
+
+宿主编译器是 GCC 5.5.0，装到 `/usr/local/gcc-5`，链接这台机器自己的 glibc 2.34。不要做旧 glibc 的 sysroot、chroot 或容器，也不要动 `/usr/bin/g++`，内核模块仍然用系统 GCC 12。
+
+配方来自 Arch Linux AUR 的 `gcc5` 5.5.0-3（维护者 severach）。那些补丁只改 `libsanitizer/`，不改编译器本身的 `basename`、`strsignal`、`SIGSTKSZ`。源码和补丁：
+
+- GCC：`https://gcc.gnu.org/pub/gcc/releases/gcc-5.5.0/gcc-5.5.0.tar.xz`
+- isl 0.18：`https://libisl.sourceforge.io/isl-0.18.tar.bz2`，解压后软链成源码树里的 `isl`
+- 补丁目录：`https://gitea.seeseepuff.be/archlinux/gcc5/raw/branch/master/`
+
+五份补丁都是 `patch -Np1`，都落在 `libsanitizer/`：
+
+- `glibc2.28-ustat.patch`：去掉 `<sys/ustat.h>`，x86_64 上 `SIZEOF_STRUCT_USTAT` 用 32
+- `glibc2.30-ipc_perm.patch`：`ipc_perm.mode` 改成 `unsigned int`
+- `78_all-libsanitizer-Fix-build-with-glibc-2.42.patch`
+- `79_all-sanitizer_common-Remove-reference-to-obsolete-termio.patch`
+- `80_all-libsanitizer-Remove-cyclades-and-scc-ioctls.patch`
+
+用系统已经装好的 gmp、mpfr、mpc，不要跑 `./contrib/download_prerequisites`。树内的 gmp 自带一份 `config.h`，编译器包含头文件时会先找到它，把宿主宏 `#undef` 掉。
+
+不要套用 Arch 把 `gcc/config/i386/t-linux64` 里 `lib64` 改成 `lib` 的那条 sed。OpenCloudOS 的库在 `lib64`。
+
+在源码树里关掉 fixincludes，再配置。不要在 configure 命令行上传 `CXX=`。
+
+```bash
+cd /tmp/gcc5-aur
+tar xf gcc-5.5.0.tar.xz
+cd gcc-5.5.0
+patch -Np1 < ../glibc2.28-ustat.patch
+patch -Np1 < ../glibc2.30-ipc_perm.patch
+patch -Np1 < ../78_all-libsanitizer-Fix-build-with-glibc-2.42.patch
+patch -Np1 < ../79_all-sanitizer_common-Remove-reference-to-obsolete-termio.patch
+patch -Np1 < ../80_all-libsanitizer-Remove-cyclades-and-scc-ioctls.patch
+ln -s ../isl-0.18 isl
+sed -i 's|\./fixinc\.sh|-c true|' gcc/Makefile.in
+
+mkdir gcc-build && cd gcc-build
+unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH CFLAGS CXXFLAGS
+../configure \
+  --prefix=/usr/local/gcc-5 \
+  --disable-libssp \
+  --disable-libstdcxx-pch \
+  --disable-libunwind-exceptions \
+  --disable-multilib \
+  --disable-werror \
+  --enable-__cxa_atexit \
+  --enable-checking=release \
+  --enable-clocale=gnu \
+  --enable-gnu-indirect-function \
+  --enable-gnu-unique-object \
+  --enable-languages=c,c++ \
+  --enable-linker-build-id \
+  --enable-lto \
+  --enable-plugin \
+  --enable-shared \
+  --enable-threads=posix \
+  --enable-version-specific-runtime-libs \
+  --with-system-zlib \
+  --with-isl
+sed -e 's/^STAGE1_CXXFLAGS.*$/& -std=gnu++11/' -i Makefile
+make -j"$(nproc)" MAKEINFO=true
+```
+
+`auto-host.h` 里每个宿主宏都包在 `#ifndef USED_FOR_TARGET` 中。生成的 `gcc/config.h` 若在包含它时这个宏仍有定义，`GATHER_STATISTICS`、`HAVE_STRSIGNAL`、`HAVE_DECL_BASENAME`、`INT64_T_IS_LONG`、`SIZEOF_LONG`、`ENABLE_DECIMAL_FLOAT` 会一起消失。表现是 `hwint.h` 里没有 `HOST_WIDE_INT`，`statistics.h` 报 `GATHER_STATISTICS must be defined`，`system.h` 里 `strsignal` 和 glibc 冲突，`libiberty.h` 里 `basename` 和 glibc 的 C++ 重载冲突，`c-cppbuiltin.c` 里 `ENABLE_DECIMAL_FLOAT` 未声明。
+
+单独预处理 `config.h` 时这些宏可以是对的，真正编译仍会失败。有效的改法是只改生成文件，不要改 `auto-host.h` 本身。libgcc 用的 `tconfig.h` 会先定义 `USED_FOR_TARGET`，再直接包含 `auto-host.h`，那里必须继续跳过宿主宏。
+
+`gcc-build/gcc/config.h` 和 `bconfig.h` 生成之后：
+
+```bash
+cd /tmp/gcc5-aur/gcc-5.5.0/gcc-build/gcc
+sed -i 's/^#include "auto-host.h"$/#undef USED_FOR_TARGET\n#include "auto-host.h"/' config.h bconfig.h
+cd ..
+make -j"$(nproc)" MAKEINFO=true
+sudo make install
+```
+
+改完不要重新 configure，否则这两个生成文件会被覆盖。保持三阶段 bootstrap。CUDA 若把头文件路径写进了 `CPATH`、`C_INCLUDE_PATH`、`CPLUS_INCLUDE_PATH` 或 `LIBRARY_PATH`，上面的 `unset` 不能省。
+
+`--enable-version-specific-runtime-libs` 把 libgcc 装到：
+
+```text
+/usr/local/gcc-5/lib/gcc/x86_64-unknown-linux-gnu/5.5.0/
+```
+
+这里有 `libgcc.a` 和 `libgcc_eh.a`，没有 `libgcc_s.so`。系统只有 `/lib64/libgcc_s.so.1`（指向 `libgcc_s-12.so.1`），没有 `/usr/lib64/libgcc_s.so`。nvcc 链接 `deviceQuery` 时会报 `找不到 -lgcc_s`。在该私有目录放一段 GNU ld 脚本，文件名就是 `libgcc_s.so`：
+
+```bash
+libdir=$(/usr/local/gcc-5/bin/g++ -print-libgcc-file-name | xargs dirname)
+sudo tee "$libdir/libgcc_s.so" >/dev/null << 'EOF'
+/* GNU ld script */
+OUTPUT_FORMAT(elf64-x86-64)
+GROUP ( /lib64/libgcc_s.so.1 -lgcc )
+EOF
+```
+
+装好后 `/usr/local/gcc-5/bin/g++ --version` 应打印 `5.5.0`。这份编译器只给 `nvcc -ccbin` 用。
+
+## nvidia-uvm 空壳
+
+CUDA 8 初始化会执行 `modprobe nvidia-uvm`。6.6 上编完整 UVM 会失败，涉及 `mmap_sem`、`vm_flags`、HMM 和 `file_operations`，这次没有移植。`kernel/nvidia-uvm/nvidia-uvm.Kbuild` 在 `KERNEL_NEW_ENOUGH_FOR_UVM` 为 1 时编整份 uvm8，为 0 时只编 `nvidia-uvm/uvm_unsupported.c`。
+
+把这一行改成 0，并保持下去：
+
+```bash
+cd /home/xiaoyong/nvidia驱动/src/NVIDIA-Linux-x86_64-367.134/kernel
+sed -i 's/^KERNEL_NEW_ENOUGH_FOR_UVM :=.*/KERNEL_NEW_ENOUGH_FOR_UVM := 0/' \
+  nvidia-uvm/nvidia-uvm.Kbuild
+grep KERNEL_NEW_ENOUGH_FOR_UVM nvidia-uvm/nvidia-uvm.Kbuild
+```
+
+`uvm_unsupported.c` 注册字符设备名 `nvidia-uvm`，次设备号 0。`open` 和 `release` 直接成功。`UVM_INITIALIZE`（`0x30000001`）通过 `rmStatus` 返回 `NV_ERR_NOT_SUPPORTED`。`UVM_DEINITIALIZE`（`0x30000002`）返回 0。它自己不创建 `/dev/nvidia-uvm`。加载成功时内核日志是：
+
+```text
+Loaded a UVM driver shell (unsupported mode) major device number ...
+```
+
+`uvm_unsupported_initialize` 必须 `return NV_ERR_NOT_SUPPORTED`。改成 `NV_OK` 后 ioctl 本身仍返回 0，CUDA 会认为 UVM 已就绪，接着发出的命令落到函数末尾的 `return -EINVAL`，`cudaGetDeviceCount` 变成 11（`invalid argument`）。返回 `NV_ERR_NOT_SUPPORTED` 时，CUDA 跳过统一内存，继续枚举设备。普通 `cudaMalloc` 和核函数可以跑，`cudaMallocManaged` 不行。
+
+以普通用户编译，显式带上 `PWD`。若之前的 `sudo make` 留下 root 拥有的 `modules.order`，先改回所有者。
+
+```bash
+cd /home/xiaoyong/nvidia驱动/src/NVIDIA-Linux-x86_64-367.134/kernel
+sudo chown -R "$(id -un):$(id -gn)" .
+rm -f nvidia-uvm.ko nvidia-uvm.o nvidia-uvm.mod.o nvidia-uvm.mod.c \
+      nvidia-uvm/uvm_unsupported.o nvidia-uvm/.uvm_unsupported.o.cmd .nvidia-uvm*.cmd
+unset CC CXX CFLAGS CXXFLAGS CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH
+make PWD="$(pwd)" CC=/usr/bin/gcc HOSTCC=/usr/bin/gcc \
+  SYSSRC=/lib/modules/$(uname -r)/build \
+  NV_KERNEL_MODULES=nvidia-uvm module
+```
+
+kbuild 的输出里应能看到 `M=/home/xiaoyong/nvidia驱动/src/NVIDIA-Linux-x86_64-367.134/kernel`，以及 `CC .../uvm_unsupported.o`。make 可能警告“内核由 `cc` 编译、你在用 `gcc`”。两边都是 Tencent Compiler 12.3.1.8-9，只是程序名不同，可以忽略。
+
+### 加载失败时先看 struct module
+
+`modinfo` 的 vermagic 与 `nvidia.ko` 相同（`6.6.119-49.22.oc9.x86_64 SMP mod_unload modversions`）仍可能 `insmod` 失败：
+
+```text
+insmod: ERROR: could not insert module nvidia-uvm.ko: Exec format error
+module: x86/modules: Invalid relocation target, existing value is nonzero for type 1
+```
+
+类型 1 是 `R_X86_64_64`。文件里的重定位槽已经是 0，把槽清零不会改变结果。内核在套用重定位之前先填写 `struct module` 的依赖链表，再把 `cleanup_module` 的地址写进同一结构。模块若按一份更短的 `struct module` 编译，这个写地址会落在已经被填过的链表头上。
+
+这次的成因是前面那次 `M=` 为空的 `sudo make` 在 `/usr/src/kernels/6.6.119-49.22.oc9.x86_64` 里跑了 `SYNC auto.conf`，生成的 `include/generated/autoconf.h` 丢掉了 `CONFIG_DEBUG_INFO_BTF_MODULES`。正在运行的内核和已经能加载的 `nvidia.ko` 都还有这个选项。它在 `exit` 前面增加 `btf_data_size` 和 `btf_data`，空壳模块因此整体错位。
+
+只把头文件补回去，不要改 `.config`，也不要在内核源码树里再跑 `make`。改 `.config` 会让下一次 kbuild 重新 `syncconfig`，补丁会被覆盖。
+
+```bash
+K=$(readlink -f /lib/modules/$(uname -r)/build)
+AH="$K/include/generated/autoconf.h"
+grep CONFIG_DEBUG_INFO_BTF_MODULES /boot/config-$(uname -r) "$AH"
+```
+
+运行中的配置是 `CONFIG_DEBUG_INFO_BTF_MODULES=y`，而 `autoconf.h` 里没有 `#define CONFIG_DEBUG_INFO_BTF_MODULES 1` 时：
+
+```bash
+sudo cp -a "$AH" "$AH.bak.$(date +%s)"
+echo '#define CONFIG_DEBUG_INFO_BTF_MODULES 1' | sudo tee -a "$AH"
+```
+
+然后按上面的用户态 `make` 重编 `nvidia-uvm`。用 `readelf -rW` 核对 `.rela.gnu.linkonce.this_module`：`nvidia.ko` 和 `nvidia-uvm.ko` 里，`init_module` 的偏移都是 `0x148`，`cleanup_module` 都是 `0x4f8`。另外几条偏移为 0 的项是 ksymtab，`nvidia.ko` 里偏移 `0x67`、加数 4 的那条是代码里的相对引用，都不是 `struct module` 的字段。
+
+这台机器的 `python3` 缺少 `encodings`，不能用来改 ELF。也不需要改。
+
+### 安装和设备节点
+
+主设备号由 `alloc_chrdev_region` 动态分配，重新加载后可能变化。按 `/proc/devices` 重建节点。
+
+```bash
+cd /home/xiaoyong/nvidia驱动/src/NVIDIA-Linux-x86_64-367.134/kernel
+sudo rmmod nvidia_uvm 2>/dev/null || true
+sudo insmod ./nvidia-uvm.ko
+dmesg | tail -3
+sudo rm -f /dev/nvidia-uvm
+major=$(awk '/nvidia-uvm/ {print $1}' /proc/devices)
+sudo mknod -m 666 /dev/nvidia-uvm c "$major" 0
+sudo install -D -m 644 nvidia-uvm.ko /lib/modules/$(uname -r)/extra/nvidia-uvm.ko
+sudo depmod -a
+```
+
+这次加载后的主设备号是 234。`/proc/devices` 里对应行是 `234 nvidia-uvm`。
+
+## 编译并运行 deviceQuery
+
+只编 `1_Utilities/deviceQuery`，计算能力用 30。`nvcc` 的宿主编译器是刚装的 GCC 5.5。
+
+```bash
+cd "$HOME/NVIDIA_CUDA-8.0_Samples/1_Utilities/deviceQuery"
+make SMS=30 HOST_COMPILER=/usr/local/gcc-5/bin/g++
+export LD_LIBRARY_PATH=/usr/local/cuda-8.0/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+./deviceQuery
+```
+
+等价的单行调用是 `nvcc -ccbin /usr/local/gcc-5/bin/g++ -gencode arch=compute_30,code=sm_30`。链接阶段若报 `找不到 -lgcc_s`，先补上面的 `libgcc_s.so` 脚本再编。运行阶段横幅写着 `CUDART static linking`，这是示例自己的字样，不表示没有用到 `/usr/local/cuda-8.0/lib64` 里的 `libcuda.so.367.134`。
+
+2026-12-05 的通过输出：
+
+```text
+Detected 4 CUDA Capable device(s)
+CUDA Driver Version / Runtime Version          8.0 / 8.0
+CUDA Capability Major/Minor version number:    3.0
+Total amount of global memory:                 4036 MBytes
+Device PCI Domain ID / Bus ID / location ID:   0 / 68 / 0
+                                               0 / 69 / 0
+                                               0 / 70 / 0
+                                               0 / 71 / 0
+Peer access between GPU0..GPU3:                Yes
+Result = PASS
+```
+
+总线号 68–71 就是 `0000:44:00.0` 到 `0000:47:00.0`。四卡之间 peer access 都是 Yes。
+
+以后在这台机器上编译自己的 CUDA 8 程序：
+
+```bash
+export PATH=/usr/local/cuda-8.0/bin:$PATH
+export LD_LIBRARY_PATH=/usr/local/cuda-8.0/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+nvcc -ccbin /usr/local/gcc-5/bin/g++ -gencode arch=compute_30,code=sm_30 your.cu
+```
