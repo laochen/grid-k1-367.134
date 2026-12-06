@@ -36,8 +36,9 @@
 | 1 | `scripts/01-nvidia-modules.sh` | 编译并加载 `nvidia.ko`、`nvidia-uvm.ko`，创建 `/dev/nvidia-uvm` |
 | 2 | `scripts/02-cuda-8.0.sh` | 下载 `cuda_8.0.61_375.26_linux-run`，用 `PERL_USE_UNSAFE_INC=1` 只装 Toolkit 和示例 |
 | 3 | `scripts/03-gcc-5.5.sh` | 下载 GCC 5.5 和 AUR 的五份 libsanitizer 补丁，装到 `/usr/local/gcc-5`，再编 `deviceQuery` |
+| 4 | `scripts/04-ffmpeg-3.4.sh` | 用系统 GCC 12 编译 FFmpeg 3.4.13，打开 `h264_nvenc` 和 `h264_cuvid` |
 
-源码树已经打过 `kernel-6.6.119.patch`。`01` 默认用 `/home/xiaoyong/nvidia驱动/src/NVIDIA-Linux-x86_64-367.134`，可以用 `SRC=` 改。下面各节是这三份脚本里每个步骤的原因。
+源码树已经打过 `kernel-6.6.119.patch`。`01` 默认用 `/home/xiaoyong/nvidia驱动/src/NVIDIA-Linux-x86_64-367.134`，可以用 `SRC=` 改。FFmpeg 的 SDK 头文件目录用 `SDK_INC=` 指定。下面各节是这些脚本里每个步骤的原因。
 
 ## 补丁
 
@@ -458,4 +459,231 @@ Result = PASS
 export PATH=/usr/local/cuda-8.0/bin:$PATH
 export LD_LIBRARY_PATH=/usr/local/cuda-8.0/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 nvcc -ccbin /usr/local/gcc-5/bin/g++ -gencode arch=compute_30,code=sm_30 your.cu
+```
+
+## FFmpeg 3.4
+
+硬件编解码用系统的 GCC 12 编译 FFmpeg，不要把 `CC` 指到 `/usr/local/gcc-5`。`h264_nvenc` 和 `h264_cuvid` 在运行时加载 `libnvidia-encode.so.367.134`、`libnvcuvid.so.367.134` 和 `libcuda.so.367.134`，这条路径不调用 `nvcc`。
+
+### 版本
+
+用 3.3 或 3.4 系列，脚本固定为最后一版 **3.4.13**。
+
+367.134 的 `NvEncodeAPIGetMaxSupportedVersion` 返回 `0x70`，也就是 NVENC API 7.0。3.3 和 3.4 还能直接对着 Video Codec SDK 7.0.1 的 `nvEncodeAPI.h`、`nvcuvid.h`、`cuviddec.h` 编译。FFmpeg 4.0 起要求的 NVENC API 更高，当前的 `nv-codec-headers` 已经到 12.x。用新头文件能编过，打开编码器时驱动只实现 7.0，会话会失败。用 7.1 或 8.0 的 SDK 头文件也会报驱动 API 不够。
+
+K1 的 NVENC 是第一代，只有 H.264。`hevc_nvenc` 即使出现在 `ffmpeg -encoders` 里，创建会话也会失败。解码用 `h264_cuvid`。
+
+四块卡的 `gpu` 编号就是 `deviceQuery` 的 Device 0 到 3，对应 PCI `0000:44:00.0` 到 `0000:47:00.0`。解码和编码写成同一个数。四路同时跑时，每个进程用 `CUDA_VISIBLE_DEVICES` 只露出一张卡，进程里面的 `gpu` 写 0。
+
+### mathops.h
+
+OpenCloudOS 自带的 GNU as 拒绝 3.4.13 里的移位指令。`libavcodec/x86/mathops.h` 的 `NEG_USR32` 在第 125 行写成 `shrl %1, %0`，约束是 `"ic"`。GCC 12 会把计数放进 `%ecx`，而 `shr` 只接受 `%cl` 或 0–31 的立即数，于是报：
+
+```text
+libavcodec/x86/mathops.h:125: 错误：operand type mismatch for `shr'
+```
+
+`NEG_SSR32` 的 `sarl` 是同一处写法。改两处指令和约束，`%b1` 把寄存器印成 `%cl`，`cI` 允许 `%cl` 或 0–31 的立即数：
+
+```bash
+sed -i \
+  -e 's/sarl %1, %0/sarl %b1, %0/' \
+  -e 's/shrl %1, %0/shrl %b1, %0/' \
+  -e 's/"ic" ((uint8_t)(-s))/"cI" ((uint8_t)(-s))/' \
+  libavcodec/x86/mathops.h
+```
+
+源码里是 `(-s)`。写成 `(-(s))` 的替换匹配不到，文件不会变，错误还会停在第 125 行。换成 GCC 5.5 也过不了，检查的是系统的 `as`。
+
+GCC 12 默认 `-fno-common`。3.4 里 `ff_log2_tab` 有多处定义，链接时会报多重定义。`configure` 的 `--extra-cflags` 带上 `-fcommon`。
+
+### configure
+
+头文件目录里要有 SDK 7.0.1 的 `nvEncodeAPI.h`（`NVENCAPI_MAJOR_VERSION` 为 7）、`nvcuvid.h` 和 `cuviddec.h`。不要打开 `--enable-libnpp` 或 `--enable-cuda-nvcc`，那两项才会用 `nvcc`，才需要 `-ccbin /usr/local/gcc-5/bin/g++`。
+
+```bash
+./configure \
+  --prefix=/usr/local/ffmpeg-nv \
+  --enable-gpl --enable-nonfree \
+  --enable-nvenc --enable-cuda --enable-cuvid \
+  --extra-cflags="-fcommon -I/usr/local/cuda-8.0/include -I${SDK_INC}" \
+  --extra-ldflags="-L/usr/local/cuda-8.0/lib64"
+```
+
+配完后 `config.h` 里要有 `CONFIG_H264_NVENC_ENCODER 1` 和 `CONFIG_H264_CUVID_DECODER 1`。没有的话就是没找到 SDK 7.0.1 的头文件，不要接着 `make`。
+
+装到 `/usr/local/ffmpeg-nv` 后：
+
+```bash
+export PATH=/usr/local/ffmpeg-nv/bin:$PATH
+export LD_LIBRARY_PATH=/usr/local/cuda-8.0/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+ffmpeg -c:v h264_cuvid -gpu 0 -i in.mp4 -c:v h264_nvenc -gpu 0 out.mp4
+```
+
+完整过程在 `scripts/04-ffmpeg-3.4.sh`。`SDK_INC` 指向 SDK 的 `Samples/common/inc`。
+
+### 调用层次和设备号
+
+3.4 的硬件转码走这四层，都在系统 GCC 12 编出来的 `libavformat`、`libavcodec`、`libavutil` 上。库的依赖是 `libavformat` 用 `libavcodec`，`libavcodec` 用 `libavutil`。
+
+1. 容器层 `libavformat` 打开输入，找到视频流。
+2. 解码层 `h264_cuvid`。`AVCodecContext.priv_data` 上的 `gpu` 在 `avcodec_open2` 之前设好，解码在对应的 K1 上做完，帧以 `NV12` 回到内存。
+3. 编码层 `h264_nvenc`。`gpu` 用同一个编号，预设用 `default`、`fast`、`hp`、`llhq` 这一组，没有后来的 `p1`–`p7`。
+4. 容器层把编码包写出去。
+
+`gpu` 就是 CUDA 的设备序号，和 `deviceQuery` 的 Device 一致：
+
+| deviceQuery | PCI | `gpu` |
+|---|---|---|
+| Device 0 | `0000:44:00.0` | 0 |
+| Device 1 | `0000:45:00.0` | 1 |
+| Device 2 | `0000:46:00.0` | 2 |
+| Device 3 | `0000:47:00.0` | 3 |
+
+命令行是同样的两个 `gpu`：
+
+```bash
+ffmpeg -c:v h264_cuvid -gpu 2 -i in.mp4 -c:v h264_nvenc -gpu 2 out.mp4
+```
+
+四路一起跑时，每个进程只露出一张卡，进程里面的 `gpu` 写 0。这个 0 是该进程看见的第一张卡，对应 `CUDA_VISIBLE_DEVICES` 里的那块物理 K1：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 ffmpeg -c:v h264_cuvid -gpu 0 -i a.mp4 -c:v h264_nvenc -gpu 0 a.out.mp4
+CUDA_VISIBLE_DEVICES=1 ffmpeg -c:v h264_cuvid -gpu 0 -i b.mp4 -c:v h264_nvenc -gpu 0 b.out.mp4
+CUDA_VISIBLE_DEVICES=2 ffmpeg -c:v h264_cuvid -gpu 0 -i c.mp4 -c:v h264_nvenc -gpu 0 c.out.mp4
+CUDA_VISIBLE_DEVICES=3 ffmpeg -c:v h264_cuvid -gpu 0 -i d.mp4 -c:v h264_nvenc -gpu 0 d.out.mp4
+```
+
+下面这段按 3.4 的接口写，把一路 H.264 从指定的 K1 解码再编码。`gpu` 取 `argv[1]`，范围 0–3。
+
+```c
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/opt.h>
+
+static void encode_write(AVCodecContext *enc, AVFrame *frame,
+                         AVFormatContext *out, AVStream *ost)
+{
+    AVPacket pkt;
+    int ret;
+
+    ret = avcodec_send_frame(enc, frame);
+    if (ret < 0)
+        return;
+
+    av_init_packet(&pkt);
+    while (ret >= 0) {
+        ret = avcodec_receive_packet(enc, &pkt);
+        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+            return;
+        if (ret < 0)
+            return;
+        av_packet_rescale_ts(&pkt, enc->time_base, ost->time_base);
+        pkt.stream_index = ost->index;
+        av_interleaved_write_frame(out, &pkt);
+        av_packet_unref(&pkt);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    AVFormatContext *in = NULL, *out = NULL;
+    AVCodecContext *dec = NULL, *enc = NULL;
+    AVCodec *decoder, *encoder;
+    AVStream *ost;
+    AVPacket pkt;
+    AVFrame *frame;
+    int v, gpu, ret;
+
+    if (argc != 4)
+        return 1;
+    gpu = atoi(argv[1]);
+    if (gpu < 0 || gpu > 3)
+        return 1;
+
+    av_register_all();
+    avcodec_register_all();
+
+    if (avformat_open_input(&in, argv[2], NULL, NULL) < 0)
+        return 1;
+    if (avformat_find_stream_info(in, NULL) < 0)
+        return 1;
+    v = av_find_best_stream(in, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    if (v < 0)
+        return 1;
+
+    decoder = avcodec_find_decoder_by_name("h264_cuvid");
+    dec = avcodec_alloc_context3(decoder);
+    avcodec_parameters_to_context(dec, in->streams[v]->codecpar);
+    dec->pkt_timebase = in->streams[v]->time_base;
+    av_opt_set_int(dec->priv_data, "gpu", gpu, 0);
+    if (avcodec_open2(dec, decoder, NULL) < 0)
+        return 1;
+
+    encoder = avcodec_find_encoder_by_name("h264_nvenc");
+    enc = avcodec_alloc_context3(encoder);
+    enc->width = dec->width;
+    enc->height = dec->height;
+    enc->pix_fmt = AV_PIX_FMT_NV12;
+    enc->time_base = in->streams[v]->time_base;
+    enc->framerate = av_guess_frame_rate(in, in->streams[v], NULL);
+    enc->bit_rate = 4000000;
+    av_opt_set_int(enc->priv_data, "gpu", gpu, 0);
+    av_opt_set(enc->priv_data, "preset", "default", 0);
+    if (avcodec_open2(enc, encoder, NULL) < 0)
+        return 1;
+
+    avformat_alloc_output_context2(&out, NULL, NULL, argv[3]);
+    ost = avformat_new_stream(out, NULL);
+    avcodec_parameters_from_context(ost->codecpar, enc);
+    ost->time_base = enc->time_base;
+    if (!(out->oformat->flags & AVFMT_NOFILE))
+        avio_open(&out->pb, argv[3], AVIO_FLAG_WRITE);
+    avformat_write_header(out, NULL);
+
+    frame = av_frame_alloc();
+    av_init_packet(&pkt);
+    while (av_read_frame(in, &pkt) >= 0) {
+        if (pkt.stream_index != v) {
+            av_packet_unref(&pkt);
+            continue;
+        }
+        ret = avcodec_send_packet(dec, &pkt);
+        av_packet_unref(&pkt);
+        if (ret < 0)
+            break;
+        while ((ret = avcodec_receive_frame(dec, frame)) >= 0) {
+            frame->pts = frame->best_effort_timestamp;
+            encode_write(enc, frame, out, ost);
+            av_frame_unref(frame);
+        }
+    }
+    avcodec_send_packet(dec, NULL);
+    while (avcodec_receive_frame(dec, frame) >= 0) {
+        frame->pts = frame->best_effort_timestamp;
+        encode_write(enc, frame, out, ost);
+        av_frame_unref(frame);
+    }
+    encode_write(enc, NULL, out, ost);
+    av_write_trailer(out);
+
+    av_frame_free(&frame);
+    avcodec_free_context(&dec);
+    avcodec_free_context(&enc);
+    avformat_close_input(&in);
+    if (out && !(out->oformat->flags & AVFMT_NOFILE))
+        avio_closep(&out->pb);
+    avformat_free_context(out);
+    return 0;
+}
+```
+
+编译和运行。`2` 是第三块 K1，也就是 `0000:46:00.0`：
+
+```bash
+export PKG_CONFIG_PATH=/usr/local/ffmpeg-nv/lib/pkgconfig
+export LD_LIBRARY_PATH=/usr/local/ffmpeg-nv/lib:/usr/local/cuda-8.0/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+gcc -o transcode transcode.c $(pkg-config --cflags --libs libavformat libavcodec libavutil)
+./transcode 2 in.mp4 out.mp4
 ```
